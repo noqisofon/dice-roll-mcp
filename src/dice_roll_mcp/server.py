@@ -12,7 +12,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from dice_roll_mcp import __version__
-from dice_roll_mcp.dice import DiceExpressionError, Number, roll_expression
+from dice_roll_mcp.dice import (
+    MAX_TOTAL_ROLLS,
+    DiceExpressionError,
+    Number,
+    RollBudget,
+    roll_expression,
+    validate_number,
+)
 
 MAX_REPEAT_COUNT = 100
 
@@ -115,12 +122,13 @@ def roll_dice(
         )
 
     rng = random.Random(seed)
+    budget = RollBudget(limit=MAX_TOTAL_ROLLS)
     results: list[SingleRollOutput] = []
     normalized_expr = expression.strip()
 
     try:
         for _ in range(count):
-            outcome = roll_expression(expression, rng=rng)
+            outcome = roll_expression(expression, rng=rng, budget=budget)
             normalized_expr = outcome.expression
             results.append(
                 SingleRollOutput(
@@ -141,12 +149,13 @@ def roll_dice(
                     ],
                 )
             )
+
+        grand_total: Number = (
+            results[0].total if count == 1 else sum(r.total for r in results)
+        )
+        grand_total = validate_number(grand_total)
     except DiceExpressionError as exc:
         raise ToolError(str(exc)) from exc
-
-    grand_total: Number = results[0].total if count == 1 else sum(r.total for r in results)
-    if isinstance(grand_total, float) and grand_total.is_integer():
-        grand_total = int(grand_total)
 
     return RollDiceResponse(
         expression=normalized_expr,

@@ -8,6 +8,7 @@ import sys
 import anyio
 from mcp import Client, StdioServerParameters
 
+from dice_roll_mcp.dice import MAX_NUMBER_MAGNITUDE, MAX_TOTAL_ROLLS
 from dice_roll_mcp.server import mcp
 
 
@@ -68,6 +69,60 @@ def test_mcp_multiple_rolls_and_error_handling() -> None:
             err = await client.call_tool("roll_dice", {"expression": "1d0"})
             assert err.is_error
             assert "at least 1" in err.content[0].text
+
+    anyio.run(_run)
+
+
+def test_mcp_large_count_and_shared_roll_budget() -> None:
+    async def _run() -> None:
+        async with Client(mcp) as client:
+            # 10 dice * 100 repetitions == 1000 rolls == MAX_TOTAL_ROLLS (allowed).
+            at_limit = await client.call_tool(
+                "roll_dice", {"expression": "10d6", "count": 100, "seed": 1}
+            )
+            assert not at_limit.is_error
+            assert at_limit.structured_content is not None
+            assert at_limit.structured_content["count"] == 100
+            assert len(at_limit.structured_content["results"]) == 100
+
+            # 11 dice * 100 repetitions == 1100 rolls > MAX_TOTAL_ROLLS (rejected).
+            over_limit = await client.call_tool(
+                "roll_dice", {"expression": "11d6", "count": 100, "seed": 1}
+            )
+            assert over_limit.is_error
+            assert f"safety limit of {MAX_TOTAL_ROLLS}" in over_limit.content[0].text
+
+            # 200 dice * 10 repetitions == 2000 rolls > MAX_TOTAL_ROLLS (rejected).
+            over_limit_2 = await client.call_tool(
+                "roll_dice", {"expression": "200d6", "count": 10}
+            )
+            assert over_limit_2.is_error
+            assert f"safety limit of {MAX_TOTAL_ROLLS}" in over_limit_2.content[0].text
+
+    anyio.run(_run)
+
+
+def test_mcp_huge_numbers_return_clear_tool_errors() -> None:
+    async def _run() -> None:
+        async with Client(mcp) as client:
+            for expr in (
+                "9" * 400 + "/1",
+                "9" * 400 + ".5",
+                "1000000000 * 1000000000",
+                "1000000000000 / 0.00001",
+            ):
+                err = await client.call_tool("roll_dice", {"expression": expr})
+                assert err.is_error
+                msg = err.content[0].text
+                assert msg != "Error executing tool roll_dice"
+                assert "exceeds" in msg or "finite" in msg
+
+            # Repeated grand total exceeding MAX_NUMBER_MAGNITUDE is also caught cleanly.
+            grand_total_err = await client.call_tool(
+                "roll_dice", {"expression": str(MAX_NUMBER_MAGNITUDE), "count": 2}
+            )
+            assert grand_total_err.is_error
+            assert "safety limit" in grand_total_err.content[0].text
 
     anyio.run(_run)
 

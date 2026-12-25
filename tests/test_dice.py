@@ -11,7 +11,9 @@ from dice_roll_mcp.dice import (
     MAX_DICE_SIDES,
     MAX_EXPRESSION_LENGTH,
     MAX_NESTING_DEPTH,
+    MAX_NUMBER_MAGNITUDE,
     DiceExpressionError,
+    RollBudget,
     roll_expression,
 )
 
@@ -94,15 +96,21 @@ def test_keep_and_drop_modifiers() -> None:
     assert res_dh.rolls[0].dropped == [6]
 
 
-def test_keep_drop_edge_counts_and_ties() -> None:
+def test_keep_drop_boundaries_and_ties() -> None:
     res_tie = roll_expression("4d6kh2", rng=_FixedRandom([4, 4, 4, 1]))
     assert res_tie.rolls[0].kept == [4, 4]
     assert res_tie.rolls[0].dropped == [4, 1]
     assert res_tie.total == 8
 
-    assert roll_expression("2d6kh5", rng=_FixedRandom([3, 5])).total == 8
-    assert roll_expression("2d6kh0", rng=_FixedRandom([3, 5])).total == 0
-    assert roll_expression("2d6dl5", rng=_FixedRandom([3, 5])).total == 0
+    # Keeping all rolled dice and dropping count - 1 dice are valid boundaries.
+    assert roll_expression("2d6kh2", rng=_FixedRandom([3, 5])).total == 8
+    assert roll_expression("2d6dl1", rng=_FixedRandom([3, 5])).total == 5
+
+    # Exploding dice may roll more dice than the initial count, so kh > count is allowed.
+    res_exp_keep = roll_expression("1d6!kh2", rng=_FixedRandom([6, 4]))
+    assert res_exp_keep.rolls[0].rolls == [6, 4]
+    assert res_exp_keep.rolls[0].kept == [6, 4]
+    assert res_exp_keep.total == 10
 
 
 def test_exploding_dice_and_combined_modifiers() -> None:
@@ -125,6 +133,21 @@ def test_seed_reproducibility() -> None:
     assert r1 == r2
 
 
+def test_shared_roll_budget_enforced_across_evaluations() -> None:
+    budget = RollBudget(limit=5)
+    roll_expression("3d6", rng=_FixedRandom([1, 2, 3]), budget=budget)
+    roll_expression("2d6", rng=_FixedRandom([4, 5]), budget=budget)
+    assert budget.used == 5
+
+    with pytest.raises(DiceExpressionError, match="safety limit of 5"):
+        roll_expression("1d6", rng=_FixedRandom([6]), budget=budget)
+
+
+def test_number_magnitude_boundary() -> None:
+    exact = roll_expression(str(MAX_NUMBER_MAGNITUDE))
+    assert exact.total == MAX_NUMBER_MAGNITUDE
+
+
 @pytest.mark.parametrize(
     "expr",
     [
@@ -139,12 +162,27 @@ def test_seed_reproducibility() -> None:
         "1d1!",
         "1d6!!",
         "4d6kh3dl1",
+        "1d6d6",
+        "2d6dl2",
+        "2d6dl5",
+        "2d6dh2",
+        "4d6kh0",
+        "4d6kl0",
+        "4d6dl0",
+        "2d6kh5",
+        "2d6kl3",
         "(1d6+1",
         "1d6+1)",
         "1d6+",
         "1d6 / 0",
         "1d6 // 0",
         "1..2",
+        "9" * 400,
+        "9" * 400 + "/1",
+        "9" * 400 + ".5",
+        "1000000000 * 1000000000",
+        "1000000000000 / 0.00001",
+        f"{MAX_NUMBER_MAGNITUDE} + 1",
         f"{MAX_DICE_COUNT + 1}d6",
         f"1d{MAX_DICE_SIDES + 1}",
         "1+" * (MAX_EXPRESSION_LENGTH // 2 + 1) + "1",

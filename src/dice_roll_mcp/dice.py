@@ -14,15 +14,19 @@ Supported syntax:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import random
 import re
 from typing import Literal
 
 MAX_EXPRESSION_LENGTH = 500
-MAX_DICE_COUNT = 1000
+MAX_DICE_COUNT = 200
 MAX_DICE_SIDES = 1_000_000
-MAX_TOTAL_ROLLS = 5000
+MAX_TOTAL_ROLLS = 1000
 MAX_NESTING_DEPTH = 32
+MAX_NUMBER_DIGITS = 15
+MAX_NUMBER_LITERAL_LENGTH = 32
+MAX_NUMBER_MAGNITUDE = 10**15
 
 KeepDropMode = Literal["kh", "kl", "dh", "dl"]
 Number = int | float
@@ -30,6 +34,21 @@ Number = int | float
 
 class DiceExpressionError(ValueError):
     """Raised when a dice expression is invalid or exceeds safety limits."""
+
+
+@dataclass
+class RollBudget:
+    """Shared die-roll counter enforced across one or more evaluations."""
+
+    limit: int = MAX_TOTAL_ROLLS
+    used: int = 0
+
+    def consume(self) -> None:
+        self.used += 1
+        if self.used > self.limit:
+            raise DiceExpressionError(
+                f"Total dice rolls exceeded safety limit of {self.limit}."
+            )
 
 
 @dataclass(frozen=True)
@@ -170,6 +189,51 @@ class _GroupNode:
 _ExprNode = _NumberNode | _DiceNode | _UnaryOpNode | _BinaryOpNode | _GroupNode
 
 
+def _parse_bounded_int(raw: str, *, label: str, max_value: int, context: str) -> int:
+    stripped = raw.lstrip("0") or "0"
+    if len(stripped) > len(str(max_value)) + 1:
+        raise DiceExpressionError(
+            f"{label} exceeds maximum of {max_value} in '{context}'."
+        )
+    value = int(raw)
+    if value > max_value:
+        raise DiceExpressionError(
+            f"{label} {value} exceeds maximum of {max_value} in '{context}'."
+        )
+    return value
+
+
+def validate_number(value: Number) -> Number:
+    """Validate that a numeric value is finite and within magnitude limits."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise DiceExpressionError("Numeric result is not finite.")
+    if abs(value) > MAX_NUMBER_MAGNITUDE:
+        raise DiceExpressionError(
+            f"Numeric value exceeds safety limit of {MAX_NUMBER_MAGNITUDE}."
+        )
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _parse_number_token(token: _Token) -> _NumberNode:
+    raw = token.value
+    if len(raw) > MAX_NUMBER_LITERAL_LENGTH:
+        raise DiceExpressionError(
+            f"Number literal at position {token.pos} exceeds maximum length of "
+            f"{MAX_NUMBER_LITERAL_LENGTH} characters."
+        )
+    int_part = raw.split(".", 1)[0].lstrip("0") or "0"
+    if len(int_part) > MAX_NUMBER_DIGITS + 1:
+        raise DiceExpressionError(
+            f"Number literal at position {token.pos} exceeds maximum of "
+            f"{MAX_NUMBER_DIGITS} integer digits."
+        )
+    val: Number = float(raw) if "." in raw else int(raw)
+    val = validate_number(val)
+    return _NumberNode(val, raw)
+
+
 def _parse_dice_token(token: _Token) -> _DiceNode:
     head = _DICE_HEAD_REGEX.match(token.value)
     if head is None:
@@ -181,24 +245,28 @@ def _parse_dice_token(token: _Token) -> _DiceNode:
     sides_str = head.group("sides")
     mods_str = head.group("mods")
 
-    count = int(count_str) if count_str is not None else 1
-    sides = 100 if sides_str == "%" else int(sides_str)
+    count = (
+        _parse_bounded_int(
+            count_str, label="Dice count", max_value=MAX_DICE_COUNT, context=token.value
+        )
+        if count_str is not None
+        else 1
+    )
+    sides = (
+        100
+        if sides_str == "%"
+        else _parse_bounded_int(
+            sides_str, label="Dice sides", max_value=MAX_DICE_SIDES, context=token.value
+        )
+    )
 
     if count < 1:
         raise DiceExpressionError(
             f"Dice count must be at least 1 in '{token.value}'."
         )
-    if count > MAX_DICE_COUNT:
-        raise DiceExpressionError(
-            f"Dice count {count} exceeds maximum of {MAX_DICE_COUNT} in '{token.value}'."
-        )
     if sides < 1:
         raise DiceExpressionError(
             f"Dice sides must be at least 1 in '{token.value}'."
-        )
-    if sides > MAX_DICE_SIDES:
-        raise DiceExpressionError(
-            f"Dice sides {sides} exceeds maximum of {MAX_DICE_SIDES} in '{token.value}'."
         )
 
     keep_drop_mode: KeepDropMode | None = None
@@ -235,12 +303,36 @@ def _parse_dice_token(token: _Token) -> _DiceNode:
                 )
             num_str = mod_match.group("num")
             keep_drop_mode = normalized_mode
-            keep_drop_count = int(num_str) if num_str else 1
+            keep_drop_count = (
+                _parse_bounded_int(
+                    num_str,
+                    label="Keep/drop count",
+                    max_value=MAX_TOTAL_ROLLS,
+                    context=token.value,
+                )
+                if num_str
+                else 1
+            )
 
     if exploding and sides < 2:
         raise DiceExpressionError(
             f"Exploding dice requires at least 2 sides in '{token.value}'."
         )
+
+    if keep_drop_mode is not None and keep_drop_count is not None:
+        if keep_drop_count < 1:
+            raise DiceExpressionError(
+                f"Keep/drop count must be at least 1 in '{token.value}'."
+            )
+        if not exploding:
+            if keep_drop_mode in ("dh", "dl") and keep_drop_count >= count:
+                raise DiceExpressionError(
+                    f"Cannot drop {keep_drop_count} dice from {count} rolled in '{token.value}'."
+                )
+            if keep_drop_mode in ("kh", "kl") and keep_drop_count > count:
+                raise DiceExpressionError(
+                    f"Cannot keep {keep_drop_count} dice from {count} rolled in '{token.value}'."
+                )
 
     return _DiceNode(
         notation=token.value,
@@ -305,8 +397,7 @@ class _Parser:
             return _parse_dice_token(tok)
         if tok.kind == "NUMBER":
             self._consume()
-            val: Number = float(tok.value) if "." in tok.value else int(tok.value)
-            return _NumberNode(val, tok.value)
+            return _parse_number_token(tok)
         if tok.kind == "LPAREN":
             self._depth += 1
             if self._depth > MAX_NESTING_DEPTH:
@@ -335,16 +426,10 @@ class _Parser:
 # Evaluator
 # ---------------------------------------------------------------------------
 
-def _normalize_number(value: Number) -> Number:
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return value
-
-
 class _Evaluator:
-    def __init__(self, rng: random.Random) -> None:
+    def __init__(self, rng: random.Random, budget: RollBudget) -> None:
         self._rng = rng
-        self._total_rolls = 0
+        self._budget = budget
         self.roll_details: list[DiceTermDetail] = []
 
     def evaluate(self, node: _ExprNode) -> tuple[Number, str]:
@@ -357,8 +442,8 @@ class _Evaluator:
         if isinstance(node, _UnaryOpNode):
             val, text = self.evaluate(node.operand)
             if node.op == "-":
-                return -val, f"-{text}"
-            return +val, f"+{text}"
+                return validate_number(-val), f"-{text}"
+            return validate_number(+val), f"+{text}"
 
         if isinstance(node, _GroupNode):
             val, text = self.evaluate(node.inner)
@@ -368,33 +453,34 @@ class _Evaluator:
             left_val, left_text = self.evaluate(node.left)
             right_val, right_text = self.evaluate(node.right)
 
-            if node.op == "+":
-                result: Number = left_val + right_val
-            elif node.op == "-":
-                result = left_val - right_val
-            elif node.op == "*":
-                result = left_val * right_val
-            elif node.op == "/":
-                if right_val == 0:
-                    raise DiceExpressionError("Division by zero.")
-                result = left_val / right_val
-            elif node.op == "//":
-                if right_val == 0:
-                    raise DiceExpressionError("Division by zero.")
-                result = left_val // right_val
-            else:  # pragma: no cover
-                raise DiceExpressionError(f"Unsupported operator '{node.op}'.")
+            try:
+                if node.op == "+":
+                    result: Number = left_val + right_val
+                elif node.op == "-":
+                    result = left_val - right_val
+                elif node.op == "*":
+                    result = left_val * right_val
+                elif node.op == "/":
+                    if right_val == 0:
+                        raise DiceExpressionError("Division by zero.")
+                    result = left_val / right_val
+                elif node.op == "//":
+                    if right_val == 0:
+                        raise DiceExpressionError("Division by zero.")
+                    result = left_val // right_val
+                else:  # pragma: no cover
+                    raise DiceExpressionError(f"Unsupported operator '{node.op}'.")
+            except OverflowError as exc:
+                raise DiceExpressionError(
+                    f"Numeric value exceeds safety limit of {MAX_NUMBER_MAGNITUDE}."
+                ) from exc
 
-            return _normalize_number(result), f"{left_text} {node.op} {right_text}"
+            return validate_number(result), f"{left_text} {node.op} {right_text}"
 
         raise DiceExpressionError(f"Unsupported AST node: {type(node).__name__}")  # pragma: no cover
 
     def _roll_one(self, sides: int) -> int:
-        self._total_rolls += 1
-        if self._total_rolls > MAX_TOTAL_ROLLS:
-            raise DiceExpressionError(
-                f"Total dice rolls exceeded safety limit of {MAX_TOTAL_ROLLS}."
-            )
+        self._budget.consume()
         return self._rng.randint(1, sides)
 
     def _eval_dice(self, node: _DiceNode) -> tuple[int, str]:
@@ -415,6 +501,7 @@ class _Evaluator:
         kept = [val for i, val in enumerate(rolls) if i in kept_indices]
         dropped = [val for i, val in enumerate(rolls) if i not in kept_indices]
         subtotal = sum(kept)
+        validate_number(subtotal)
 
         self.roll_details.append(
             DiceTermDetail(
@@ -469,12 +556,16 @@ class _Evaluator:
 def roll_expression(
     expression: str,
     rng: random.Random | None = None,
+    *,
+    budget: RollBudget | None = None,
 ) -> RollResult:
     """Parse and evaluate a dice expression, returning the total and breakdown.
 
     Args:
         expression: Dice expression string such as ``"1d6+1"`` or ``"4d6kh3"``.
         rng: Optional :class:`random.Random` instance for deterministic rolls.
+        budget: Optional shared :class:`RollBudget` to cap total die rolls across
+            multiple evaluations.
 
     Returns:
         A :class:`RollResult` with the evaluated total and per-term roll details.
@@ -484,9 +575,12 @@ def roll_expression(
     """
     tokens = _tokenize(expression)
     ast = _Parser(tokens).parse()
-    evaluator = _Evaluator(rng if rng is not None else random.Random())
+    evaluator = _Evaluator(
+        rng if rng is not None else random.Random(),
+        budget if budget is not None else RollBudget(),
+    )
     total, expr_breakdown = evaluator.evaluate(ast)
-    total = _normalize_number(total)
+    total = validate_number(total)
     return RollResult(
         expression=expression.strip(),
         total=total,
