@@ -126,6 +126,20 @@ def test_exploding_dice_and_combined_modifiers() -> None:
     assert res_combo.rolls[0].dropped == [3]
     assert res_combo.total == 10
 
+    res_drop_exp = roll_expression("2d6!dl1", rng=_FixedRandom([6, 2, 4]))
+    assert res_drop_exp.rolls[0].rolls == [6, 2, 4]
+    assert res_drop_exp.rolls[0].exploded == 1
+    assert res_drop_exp.rolls[0].kept == [6, 4]
+    assert res_drop_exp.rolls[0].dropped == [2]
+    assert res_drop_exp.total == 10
+
+    res_drop_no_exp = roll_expression("2d6!dh1", rng=_FixedRandom([5, 3]))
+    assert res_drop_no_exp.rolls[0].rolls == [5, 3]
+    assert res_drop_no_exp.rolls[0].exploded == 0
+    assert res_drop_no_exp.rolls[0].kept == [3]
+    assert res_drop_no_exp.rolls[0].dropped == [5]
+    assert res_drop_no_exp.total == 3
+
 
 def test_seed_reproducibility() -> None:
     r1 = roll_expression("3d6 + 2d10 + 5", rng=random.Random(12345))
@@ -163,6 +177,10 @@ def test_number_magnitude_boundary() -> None:
         "1d6!!",
         "4d6kh3dl1",
         "1d6d6",
+        "1d6!dl1",
+        "1d6!dh1",
+        "2d6!dl2",
+        "2d6!dh3",
         "2d6dl2",
         "2d6dl5",
         "2d6dh2",

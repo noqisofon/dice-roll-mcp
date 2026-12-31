@@ -324,15 +324,14 @@ def _parse_dice_token(token: _Token) -> _DiceNode:
             raise DiceExpressionError(
                 f"Keep/drop count must be at least 1 in '{token.value}'."
             )
-        if not exploding:
-            if keep_drop_mode in ("dh", "dl") and keep_drop_count >= count:
-                raise DiceExpressionError(
-                    f"Cannot drop {keep_drop_count} dice from {count} rolled in '{token.value}'."
-                )
-            if keep_drop_mode in ("kh", "kl") and keep_drop_count > count:
-                raise DiceExpressionError(
-                    f"Cannot keep {keep_drop_count} dice from {count} rolled in '{token.value}'."
-                )
+        if keep_drop_mode in ("dh", "dl") and keep_drop_count >= count:
+            raise DiceExpressionError(
+                f"Cannot drop {keep_drop_count} dice from {count} rolled in '{token.value}'."
+            )
+        if not exploding and keep_drop_mode in ("kh", "kl") and keep_drop_count > count:
+            raise DiceExpressionError(
+                f"Cannot keep {keep_drop_count} dice from {count} rolled in '{token.value}'."
+            )
 
     return _DiceNode(
         notation=token.value,
